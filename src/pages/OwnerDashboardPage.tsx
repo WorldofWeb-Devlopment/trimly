@@ -3,7 +3,6 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   Ban,
   Calendar,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -18,7 +17,6 @@ import {
   Settings,
   User,
   X,
-  XCircle,
 } from 'lucide-react';
 import { BrandMark } from '../components/ui/BrandMark';
 import { Button } from '../components/ui/Button';
@@ -26,16 +24,29 @@ import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { EmptyState, ErrorState, SkeletonRow } from '../components/ui/StateBlock';
 import { SetupNotice } from '../components/ui/SetupNotice';
+import { ToastViewport, type ToastItem } from '../components/ui/Toast';
 import { AddBookingModal } from '../components/owner/AddBookingModal';
 import { AddBlockModal } from '../components/owner/AddBlockModal';
+import { BookingActionMenu, type BookingAction } from '../components/owner/BookingActionMenu';
+import {
+  BookingConfirmModal,
+  BookingDetailsModal,
+  RescheduleRebookModal,
+  type ConfirmActionType,
+} from '../components/owner/BookingModals';
 import { ServicesTab } from '../components/owner/ServicesTab';
 import { SettingsTab } from '../components/owner/SettingsTab';
 import { ShareTab } from '../components/owner/ShareTab';
 import { isSupabaseConfigured } from '../lib/config';
 import { getSupabaseClient } from '../lib/supabase';
 import {
+  archiveBooking,
+  deleteBookingPermanently,
   fetchOwnerDashboard,
   fetchOwnerSalons,
+  rebookBooking,
+  rescheduleBooking,
+  restoreBooking,
   searchOwnerReservations,
   signOutOwner,
   updateReservationStatus,
@@ -49,10 +60,11 @@ import {
   getTodayIst,
 } from '../lib/datetime';
 import { cn, formatDuration, formatInr } from '../lib/format';
-import { formatPhoneDisplay } from '../lib/validation';
+import { formatPhoneDisplay, generateIdempotencyKey } from '../lib/validation';
 import type { OwnerReservation, OwnerSalonBundle } from '../types/trimly';
 
 type DashboardTab = 'schedule' | 'services' | 'share' | 'settings';
+type BookingFilter = 'all' | 'confirmed' | 'completed' | 'cancelled' | 'archived';
 
 const SOURCE_LABELS: Record<OwnerReservation['source'], string> = {
   online: 'Online',
@@ -68,6 +80,9 @@ function getStatusBadge(
     return item.status === 'active'
       ? { tone: 'volt', label: 'Blocked' }
       : { tone: 'neutral', label: 'Removed' };
+  }
+  if (item.archived_at) {
+    return { tone: 'neutral', label: `Archived · ${item.status}` };
   }
   switch (item.status) {
     case 'confirmed':
@@ -91,21 +106,40 @@ export function OwnerDashboardPage() {
   const [loadingSalon, setLoadingSalon] = useState(true);
 
   const [activeTab, setActiveTab] = useState<DashboardTab>('schedule');
+  const [statusFilter, setStatusFilter] = useState<BookingFilter>('all');
   const todayIst = useMemo(() => getTodayIst(), []);
   const [selectedDate, setSelectedDate] = useState<string>(todayIst);
 
   const [reservations, setReservations] = useState<OwnerReservation[]>([]);
   const [loadingSchedule, setLoadingSchedule] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<OwnerReservation[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
 
+  // Modals & action state
   const [addBookingOpen, setAddBookingOpen] = useState(false);
   const [addBlockOpen, setAddBlockOpen] = useState(false);
+  const [detailsItem, setDetailsItem] = useState<OwnerReservation | null>(null);
+  const [confirmState, setConfirmState] = useState<{ action: ConfirmActionType; item: OwnerReservation } | null>(null);
+  const [timeModalState, setTimeModalState] = useState<{ mode: 'reschedule' | 'rebook'; item: OwnerReservation } | null>(null);
+  const [timeModalError, setTimeModalError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  // Toast notifications
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const pushToast = useCallback((tone: ToastItem['tone'], message: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const loadOwnerBundle = useCallback(async () => {
     setLoadingSalon(true);
@@ -176,7 +210,7 @@ export function OwnerDashboardPage() {
     }
   }, [bundle, selectedDate, activeTab, loadDashboard]);
 
-  // Debounced cross-date search by Booking ID, Booking Reference, Customer ID, Name, or Mobile
+  // Debounced cross-date search
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!bundle || activeTab !== 'schedule') return;
@@ -210,25 +244,185 @@ export function OwnerDashboardPage() {
     };
   }, [bundle, activeTab, searchQuery]);
 
-  const isSearchMode = searchQuery.trim().length >= 2;
-  const displayedReservations = isSearchMode ? (searchResults ?? []) : reservations;
-
-  const handleStatusChange = async (
-    item: OwnerReservation,
-    next: 'completed' | 'cancelled' | 'removed',
-  ) => {
-    setActionBusyId(item.id);
-    setActionError(null);
-    const res = await updateReservationStatus(item.id, next);
-    setActionBusyId(null);
-    if (!res.ok) {
-      setActionError(res.message);
-      return;
-    }
+  const refreshAfterAction = useCallback(async () => {
     await loadDashboard();
     if (bundle && searchQuery.trim().length >= 2) {
       const sRes = await searchOwnerReservations(bundle.salon.id, searchQuery.trim());
       if (sRes.ok) setSearchResults(sRes.reservations);
+    }
+  }, [bundle, searchQuery, loadDashboard]);
+
+  const isSearchMode = searchQuery.trim().length >= 2;
+  const sourceList = useMemo(
+    () => (isSearchMode ? (searchResults ?? []) : reservations),
+    [isSearchMode, searchResults, reservations],
+  );
+
+  // Dynamic tab counts (archived bookings are excluded from main schedule counts)
+  const filterCounts = useMemo(() => {
+    const bookings = sourceList.filter((r) => r.entry_type === 'booking');
+    const nonArchivedBookings = bookings.filter((r) => !r.archived_at);
+    const archivedBookings = bookings.filter((r) => Boolean(r.archived_at));
+    const blocks = sourceList.filter((r) => r.entry_type === 'block');
+
+    return {
+      all: nonArchivedBookings.length + blocks.length,
+      confirmed: nonArchivedBookings.filter((r) => r.status === 'confirmed').length,
+      completed: nonArchivedBookings.filter((r) => r.status === 'completed').length,
+      cancelled: nonArchivedBookings.filter((r) => r.status === 'cancelled').length,
+      archived: archivedBookings.length,
+    };
+  }, [sourceList]);
+
+  const displayedReservations = useMemo(() => {
+    return sourceList.filter((item) => {
+      if (statusFilter === 'archived') {
+        return item.entry_type === 'booking' && Boolean(item.archived_at);
+      }
+      if (item.archived_at) return false;
+      if (statusFilter === 'all') return true;
+      return item.entry_type === 'booking' && item.status === statusFilter;
+    });
+  }, [sourceList, statusFilter]);
+
+  // Revenue stats: archived COMPLETED bookings retain revenue history!
+  const analytics = useMemo(() => {
+    const allBookings = reservations.filter((r) => r.entry_type === 'booking');
+    const nonCancelledBookings = allBookings.filter((r) => r.status !== 'cancelled');
+    const completedBookings = allBookings.filter((r) => r.status === 'completed');
+    const archivedCompletedInr = completedBookings
+      .filter((r) => Boolean(r.archived_at))
+      .reduce((sum, r) => sum + (r.price_inr ?? 0), 0);
+    const confirmedBookings = allBookings.filter((r) => r.status === 'confirmed' && !r.archived_at);
+    const cancelledBookings = allBookings.filter((r) => r.status === 'cancelled');
+    const activeBlocks = reservations.filter(
+      (r) => r.entry_type === 'block' && r.status === 'active',
+    );
+    const projectedInr = nonCancelledBookings.reduce((sum, r) => sum + (r.price_inr ?? 0), 0);
+    const completedInr = completedBookings.reduce((sum, r) => sum + (r.price_inr ?? 0), 0);
+
+    const activeNonArchived = nonCancelledBookings.filter((r) => !r.archived_at);
+    const onlineCount = activeNonArchived.filter((r) => r.source === 'online').length;
+    const walkInCount = activeNonArchived.filter((r) => r.source === 'walk_in').length;
+    const phoneCount = activeNonArchived.filter((r) => r.source === 'phone').length;
+    const totalForBar = Math.max(1, activeNonArchived.length);
+
+    return {
+      totalBookings: nonCancelledBookings.length,
+      confirmed: confirmedBookings.length,
+      completed: completedBookings.length,
+      cancelled: cancelledBookings.length,
+      blocks: activeBlocks.length,
+      projectedInr,
+      completedInr,
+      archivedCompletedInr,
+      onlinePct: Math.round((onlineCount / totalForBar) * 100),
+      walkInPct: Math.round((walkInCount / totalForBar) * 100),
+      phonePct: Math.round((phoneCount / totalForBar) * 100),
+      onlineCount,
+      walkInCount,
+      phoneCount,
+      completionPct: nonCancelledBookings.length
+        ? Math.round((completedBookings.length / nonCancelledBookings.length) * 100)
+        : 0,
+    };
+  }, [reservations]);
+
+  const handleActionSelect = (action: BookingAction, item: OwnerReservation) => {
+    if (action === 'view') {
+      setDetailsItem(item);
+      return;
+    }
+    if (action === 'reschedule' || action === 'rebook') {
+      setTimeModalError(null);
+      setTimeModalState({ mode: action, item });
+      return;
+    }
+    setConfirmState({ action, item });
+  };
+
+  const handleExecuteConfirm = async () => {
+    if (!confirmState) return;
+    const { action, item } = confirmState;
+    const refLabel = item.booking_code || item.booking_ref || 'booking';
+    setActionBusy(true);
+
+    let ok = false;
+    let errorMsg = '';
+    let successMsg = '';
+
+    if (action === 'complete') {
+      const res = await updateReservationStatus(item.id, 'completed');
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = `${refLabel} marked as completed. Revenue updated.`;
+    } else if (action === 'cancel') {
+      const res = await updateReservationStatus(item.id, 'cancelled');
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = `${refLabel} cancelled. Time slot is now open for booking.`;
+    } else if (action === 'remove_block') {
+      const res = await updateReservationStatus(item.id, 'removed');
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = 'Blocked window removed. Time slot reopened.';
+    } else if (action === 'archive') {
+      const res = await archiveBooking(item.id);
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = `${refLabel} moved to Archived.`;
+    } else if (action === 'restore') {
+      const res = await restoreBooking(item.id);
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = `${refLabel} restored to the active schedule.`;
+    } else if (action === 'delete') {
+      const res = await deleteBookingPermanently(item.id);
+      ok = res.ok;
+      errorMsg = res.ok ? '' : res.message;
+      successMsg = `${refLabel} permanently deleted.`;
+    }
+
+    setActionBusy(false);
+
+    if (!ok) {
+      pushToast('error', errorMsg || 'Action failed. Please try again.');
+      return;
+    }
+
+    setConfirmState(null);
+    pushToast('success', successMsg);
+    await refreshAfterAction();
+  };
+
+  const handleTimeModalSubmit = async (newStartIso: string) => {
+    if (!timeModalState) return;
+    const { mode, item } = timeModalState;
+    setActionBusy(true);
+    setTimeModalError(null);
+
+    if (mode === 'reschedule') {
+      const res = await rescheduleBooking(item.id, newStartIso);
+      setActionBusy(false);
+      if (!res.ok) {
+        setTimeModalError(res.message);
+        pushToast('error', res.message);
+        return;
+      }
+      setTimeModalState(null);
+      pushToast('success', `${item.booking_code || item.booking_ref} rescheduled.`);
+      await refreshAfterAction();
+    } else {
+      const res = await rebookBooking(item.id, newStartIso, generateIdempotencyKey());
+      setActionBusy(false);
+      if (!res.ok) {
+        setTimeModalError(res.message);
+        pushToast('error', res.message);
+        return;
+      }
+      setTimeModalState(null);
+      pushToast('success', `Rebooked as ${res.booking_code || res.booking_ref}.`);
+      await refreshAfterAction();
     }
   };
 
@@ -236,42 +430,6 @@ export function OwnerDashboardPage() {
     await signOutOwner();
     navigate('/owner/login', { replace: true });
   };
-
-  const analytics = useMemo(() => {
-    const allBookings = reservations.filter((r) => r.entry_type === 'booking');
-    const activeBookings = allBookings.filter((r) => r.status !== 'cancelled');
-    const completedBookings = allBookings.filter((r) => r.status === 'completed');
-    const confirmedBookings = allBookings.filter((r) => r.status === 'confirmed');
-    const cancelledBookings = allBookings.filter((r) => r.status === 'cancelled');
-    const activeBlocks = reservations.filter(
-      (r) => r.entry_type === 'block' && r.status === 'active',
-    );
-    const projectedInr = activeBookings.reduce((sum, r) => sum + (r.price_inr ?? 0), 0);
-    const completedInr = completedBookings.reduce((sum, r) => sum + (r.price_inr ?? 0), 0);
-    const onlineCount = activeBookings.filter((r) => r.source === 'online').length;
-    const walkInCount = activeBookings.filter((r) => r.source === 'walk_in').length;
-    const phoneCount = activeBookings.filter((r) => r.source === 'phone').length;
-
-    const totalForBar = Math.max(1, activeBookings.length);
-    return {
-      totalBookings: activeBookings.length,
-      confirmed: confirmedBookings.length,
-      completed: completedBookings.length,
-      cancelled: cancelledBookings.length,
-      blocks: activeBlocks.length,
-      projectedInr,
-      completedInr,
-      onlinePct: Math.round((onlineCount / totalForBar) * 100),
-      walkInPct: Math.round((walkInCount / totalForBar) * 100),
-      phonePct: Math.round((phoneCount / totalForBar) * 100),
-      onlineCount,
-      walkInCount,
-      phoneCount,
-      completionPct: activeBookings.length
-        ? Math.round((completedBookings.length / activeBookings.length) * 100)
-        : 0,
-    };
-  }, [reservations]);
 
   if (!isSupabaseConfigured) {
     return <SetupNotice />;
@@ -311,6 +469,14 @@ export function OwnerDashboardPage() {
     { id: 'services', label: 'Services', icon: <Scissors className="h-4 w-4" /> },
     { id: 'share', label: 'Share & QR', icon: <QrCode className="h-4 w-4" /> },
     { id: 'settings', label: 'Hours & Salon', icon: <Settings className="h-4 w-4" /> },
+  ];
+
+  const filterTabs: Array<{ id: BookingFilter; label: string; count: number }> = [
+    { id: 'all', label: 'All Bookings', count: filterCounts.all },
+    { id: 'confirmed', label: 'Confirmed', count: filterCounts.confirmed },
+    { id: 'completed', label: 'Completed', count: filterCounts.completed },
+    { id: 'cancelled', label: 'Cancelled', count: filterCounts.cancelled },
+    { id: 'archived', label: 'Archived', count: filterCounts.archived },
   ];
 
   return (
@@ -443,8 +609,8 @@ export function OwnerDashboardPage() {
       <main className="flex-1 min-w-0 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
         <div className="mx-auto max-w-6xl">
           {activeTab === 'schedule' && (
-            <div className="space-y-6 animate-trimly-enter">
-              {/* Top Heading + Primary Actions */}
+            <div className="space-y-5 animate-trimly-enter">
+              {/* Heading + Primary Actions */}
               <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between border-b border-[#A7CBD0] pb-4">
                 <div>
                   <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#466168]">
@@ -470,7 +636,7 @@ export function OwnerDashboardPage() {
                 </div>
               </div>
 
-              {/* Calendar Switcher + Cross-date Search */}
+              {/* Calendar Switcher + Search */}
               <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex items-center rounded-xl border border-[#202D48] bg-white p-1">
@@ -552,18 +718,21 @@ export function OwnerDashboardPage() {
                   </div>
                   <div className="mt-1 text-[11px] text-[#D5EDF0] tabular-nums">
                     {formatInr(analytics.completedInr)} collected
+                    {analytics.archivedCompletedInr > 0
+                      ? ` (incl. ${formatInr(analytics.archivedCompletedInr)} archived)`
+                      : ''}
                   </div>
                 </Card>
 
                 <Card className="p-4">
                   <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#466168]">
-                    Active Bookings
+                    Total Bookings
                   </div>
                   <div className="mt-1.5 font-display text-2xl font-bold text-[#192D32] tabular-nums sm:text-3xl">
                     {analytics.totalBookings}
                   </div>
                   <div className="mt-1 text-[11px] text-[#466168] tabular-nums">
-                    {analytics.confirmed} upcoming · {analytics.cancelled} cancelled
+                    {analytics.confirmed} confirmed · {analytics.cancelled} cancelled
                   </div>
                 </Card>
 
@@ -595,8 +764,8 @@ export function OwnerDashboardPage() {
                 </Card>
               </div>
 
-              {/* Clean Booking Channel Breakdown */}
-              {!isSearchMode && analytics.totalBookings > 0 && (
+              {/* Channel Mix */}
+              {!isSearchMode && analytics.onlineCount + analytics.walkInCount + analytics.phoneCount > 0 && (
                 <Card className="p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex items-center gap-3 shrink-0">
                     <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-[#466168]">
@@ -631,12 +800,50 @@ export function OwnerDashboardPage() {
                 </Card>
               )}
 
+              {/* Status Filter Tabs with Dynamic Counts */}
+              <div
+                role="tablist"
+                aria-label="Filter bookings by status"
+                className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1"
+              >
+                {filterTabs.map((tab) => {
+                  const active = statusFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setStatusFilter(tab.id)}
+                      className={cn(
+                        'inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-xl border px-3.5 text-[13px] font-semibold transition-all duration-150 cursor-pointer',
+                        active
+                          ? 'border-[#202D48] bg-[#202D48] text-white'
+                          : 'border-[#A7CBD0] bg-white text-[#192D32] hover:border-[#202D48] hover:bg-[#B8DDE1]/40',
+                      )}
+                    >
+                      <span>{tab.label}</span>
+                      <span
+                        className={cn(
+                          'inline-flex min-w-[22px] items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-bold tabular-nums',
+                          active
+                            ? 'bg-[#F5FA16] text-[#192D32]'
+                            : 'bg-[#D5EDF0] text-[#192D32]',
+                        )}
+                      >
+                        {tab.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
               {isSearchMode && (
                 <div className="flex items-center justify-between text-[13px] font-medium text-[#192D32]">
                   <span>
                     {searching
                       ? `Searching across all dates for "${searchQuery.trim()}"...`
-                      : `${displayedReservations.length} matching ${displayedReservations.length === 1 ? 'booking' : 'bookings'} for "${searchQuery.trim()}"`}
+                      : `${displayedReservations.length} matching ${displayedReservations.length === 1 ? 'record' : 'records'} for "${searchQuery.trim()}"`}
                   </span>
                   <button
                     type="button"
@@ -648,15 +855,6 @@ export function OwnerDashboardPage() {
                 </div>
               )}
 
-              {actionError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-[#B42318]/40 bg-white px-4 py-3 text-[13px] font-medium text-[#B42318]"
-                >
-                  {actionError}
-                </div>
-              )}
-
               {/* Appointments List (Table on Desktop, Cards on Mobile) */}
               {(isSearchMode ? searching : loadingSchedule) ? (
                 <SkeletonRow count={4} />
@@ -664,59 +862,60 @@ export function OwnerDashboardPage() {
                 <ErrorState
                   title={isSearchMode ? 'Search unavailable' : 'Could not load schedule'}
                   message={(isSearchMode ? searchError : scheduleError) ?? 'Unable to load bookings.'}
-                  onRetry={() => {
-                    if (isSearchMode && bundle) {
-                      void searchOwnerReservations(bundle.salon.id, searchQuery.trim()).then((r) => {
-                        if (r.ok) {
-                          setSearchError(null);
-                          setSearchResults(r.reservations);
-                        } else {
-                          setSearchError(r.message);
-                        }
-                      });
-                    } else {
-                      void loadDashboard();
-                    }
-                  }}
+                  onRetry={() => void refreshAfterAction()}
                 />
               ) : displayedReservations.length === 0 ? (
                 <EmptyState
                   title={
-                    isSearchMode
-                      ? `No bookings match "${searchQuery.trim()}"`
-                      : `No appointments for ${formatDateLabel(selectedDate, todayIst)}`
+                    statusFilter === 'archived'
+                      ? 'No archived bookings'
+                      : isSearchMode
+                        ? `No bookings match "${searchQuery.trim()}"`
+                        : statusFilter === 'all'
+                          ? `No appointments for ${formatDateLabel(selectedDate, todayIst)}`
+                          : `No ${statusFilter} bookings`
                   }
                   description={
-                    isSearchMode
-                      ? 'Try a Booking ID (TRM-BKG-0001), booking reference, customer name, or mobile number.'
-                      : 'Online bookings, walk-ins, phone bookings, and blocked time ranges will appear here.'
+                    statusFilter === 'archived'
+                      ? 'Completed or cancelled bookings you archive will appear here safely.'
+                      : isSearchMode
+                        ? 'Try a Booking ID (TRM-BKG-0001), booking reference, customer name, or mobile number.'
+                        : 'Switch filter tabs or pick another date to inspect more bookings.'
                   }
-                  actionLabel={isSearchMode ? 'Clear search' : 'Add walk-in or phone booking'}
+                  actionLabel={
+                    statusFilter !== 'all'
+                      ? 'Show all bookings'
+                      : isSearchMode
+                        ? 'Clear search'
+                        : 'Add walk-in or phone booking'
+                  }
                   onAction={() => {
-                    if (isSearchMode) setSearchQuery('');
+                    if (statusFilter !== 'all') setStatusFilter('all');
+                    else if (isSearchMode) setSearchQuery('');
                     else if (bundle.services.length > 0) setAddBookingOpen(true);
                   }}
                 />
               ) : (
                 <>
-                  {/* Desktop Appointment Management Table */}
-                  <div className="hidden xl:block overflow-hidden rounded-xl border border-[#202D48] bg-white">
+                  {/* Desktop Appointment Management Table (overflow-visible so dropdown never clips) */}
+                  <div className="hidden xl:block rounded-xl border border-[#202D48] bg-white overflow-visible">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="border-b border-[#A7CBD0] bg-[#D5EDF0]/70 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#192D32]">
-                          <th className="py-3.5 px-4">Time (IST)</th>
+                          <th className="py-3.5 px-4 rounded-tl-xl">Time (IST)</th>
                           <th className="py-3.5 px-4">IDs</th>
                           <th className="py-3.5 px-4">Customer / Block</th>
                           <th className="py-3.5 px-4">Service &amp; Amount</th>
                           <th className="py-3.5 px-4">Status</th>
-                          <th className="py-3.5 px-4 text-right">Actions</th>
+                          <th className="py-3.5 px-4 text-right rounded-tr-xl">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#D5EDF0] text-sm">
                         {displayedReservations.map((item) => {
                           const statusBadge = getStatusBadge(item);
-                          const isMuted = item.status === 'cancelled' || item.status === 'removed';
-                          const busy = actionBusyId === item.id;
+                          const isMuted =
+                            (item.status === 'cancelled' || item.status === 'removed') &&
+                            !item.archived_at;
                           const barberLabel = item.barber_name || bundle.barber?.name;
 
                           return (
@@ -725,7 +924,7 @@ export function OwnerDashboardPage() {
                               className={cn(
                                 'transition-colors hover:bg-[#D5EDF0]/30',
                                 item.entry_type === 'block' && item.status === 'active' && 'bg-[#F5FA16]/20',
-                                isMuted && 'opacity-55',
+                                isMuted && 'opacity-65',
                               )}
                             >
                               <td className="py-4 px-4 align-top whitespace-nowrap">
@@ -830,39 +1029,42 @@ export function OwnerDashboardPage() {
                               </td>
 
                               <td className="py-4 px-4 align-top text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-2">
-                                  {item.entry_type === 'booking' && item.status === 'confirmed' && (
-                                    <>
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  {item.entry_type === 'booking' &&
+                                    !item.archived_at &&
+                                    item.status === 'confirmed' && (
                                       <Button
                                         variant="secondary"
                                         size="sm"
-                                        loading={busy}
-                                        onClick={() => void handleStatusChange(item, 'completed')}
+                                        onClick={() => handleActionSelect('complete', item)}
                                       >
-                                        <CheckCircle2 className="h-3.5 w-3.5 text-[#0F7648]" />
                                         Complete
                                       </Button>
-                                      <Button
-                                        variant="danger"
-                                        size="sm"
-                                        disabled={busy}
-                                        onClick={() => void handleStatusChange(item, 'cancelled')}
-                                      >
-                                        <XCircle className="h-3.5 w-3.5" />
-                                        Cancel
-                                      </Button>
-                                    </>
+                                    )}
+                                  {item.entry_type === 'booking' && item.archived_at && (
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() => handleActionSelect('restore', item)}
+                                    >
+                                      Restore
+                                    </Button>
                                   )}
                                   {item.entry_type === 'block' && item.status === 'active' && (
                                     <Button
                                       variant="danger"
                                       size="sm"
-                                      loading={busy}
-                                      onClick={() => void handleStatusChange(item, 'removed')}
+                                      onClick={() => handleActionSelect('remove_block', item)}
                                     >
-                                      <XCircle className="h-3.5 w-3.5" />
                                       Remove block
                                     </Button>
+                                  )}
+                                  {item.entry_type === 'booking' && (
+                                    <BookingActionMenu
+                                      item={item}
+                                      onAction={handleActionSelect}
+                                      align="right"
+                                    />
                                   )}
                                 </div>
                               </td>
@@ -873,12 +1075,13 @@ export function OwnerDashboardPage() {
                     </table>
                   </div>
 
-                  {/* Mobile / Tablet Card Layout */}
+                  {/* Mobile / Tablet Card Layout with Three-Dot Action Menu */}
                   <div className="space-y-3 xl:hidden">
                     {displayedReservations.map((item) => {
                       const statusBadge = getStatusBadge(item);
-                      const isMuted = item.status === 'cancelled' || item.status === 'removed';
-                      const busy = actionBusyId === item.id;
+                      const isMuted =
+                        (item.status === 'cancelled' || item.status === 'removed') &&
+                        !item.archived_at;
                       const salonLabel = item.salon_name || bundle.salon.name;
                       const barberLabel = item.barber_name || bundle.barber?.name;
 
@@ -886,13 +1089,10 @@ export function OwnerDashboardPage() {
                         <Card
                           key={item.id}
                           tone={item.entry_type === 'block' && item.status === 'active' ? 'volt' : 'white'}
-                          className={cn(
-                            'space-y-3',
-                            isMuted && 'opacity-55',
-                          )}
+                          className={cn('space-y-3', isMuted && 'opacity-65')}
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-1.5 min-w-0">
                               {isSearchMode && (
                                 <div className="text-[11px] font-semibold uppercase text-[#466168]">
                                   {formatIsoDateLong(item.start_at)}
@@ -902,13 +1102,19 @@ export function OwnerDashboardPage() {
                                 <Clock className="h-4 w-4 text-[#202D48]" />
                                 {formatTimeRangeIst(item.start_at, item.end_at)}
                               </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                <Badge tone={statusBadge.tone}>{statusBadge.label}</Badge>
+                                {item.entry_type === 'booking' && (
+                                  <Badge tone="neutral">{SOURCE_LABELS[item.source]}</Badge>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              <Badge tone={statusBadge.tone}>{statusBadge.label}</Badge>
-                              {item.entry_type === 'booking' && (
-                                <Badge tone="neutral">{SOURCE_LABELS[item.source]}</Badge>
-                              )}
-                            </div>
+
+                            <BookingActionMenu
+                              item={item}
+                              onAction={handleActionSelect}
+                              align="right"
+                            />
                           </div>
 
                           {item.entry_type === 'booking' ? (
@@ -971,42 +1177,6 @@ export function OwnerDashboardPage() {
                               </div>
                             </div>
                           )}
-
-                          <div className="flex flex-wrap gap-2 border-t border-[#D5EDF0] pt-3">
-                            {item.entry_type === 'booking' && item.status === 'confirmed' && (
-                              <>
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  loading={busy}
-                                  onClick={() => void handleStatusChange(item, 'completed')}
-                                >
-                                  <CheckCircle2 className="h-4 w-4 text-[#0F7648]" />
-                                  Complete
-                                </Button>
-                                <Button
-                                  variant="danger"
-                                  size="sm"
-                                  disabled={busy}
-                                  onClick={() => void handleStatusChange(item, 'cancelled')}
-                                >
-                                  <XCircle className="h-4 w-4" />
-                                  Cancel
-                                </Button>
-                              </>
-                            )}
-                            {item.entry_type === 'block' && item.status === 'active' && (
-                              <Button
-                                variant="danger"
-                                size="sm"
-                                loading={busy}
-                                onClick={() => void handleStatusChange(item, 'removed')}
-                              >
-                                <XCircle className="h-4 w-4" />
-                                Remove block
-                              </Button>
-                            )}
-                          </div>
                         </Card>
                       );
                     })}
@@ -1044,7 +1214,10 @@ export function OwnerDashboardPage() {
         salonId={bundle.salon.id}
         services={bundle.services}
         defaultDate={selectedDate}
-        onCreated={() => void loadDashboard()}
+        onCreated={() => {
+          pushToast('success', 'Booking added to schedule.');
+          void refreshAfterAction();
+        }}
       />
 
       <AddBlockModal
@@ -1052,8 +1225,45 @@ export function OwnerDashboardPage() {
         onClose={() => setAddBlockOpen(false)}
         salonId={bundle.salon.id}
         defaultDate={selectedDate}
-        onCreated={() => void loadDashboard()}
+        onCreated={() => {
+          pushToast('success', 'Time window blocked.');
+          void refreshAfterAction();
+        }}
       />
+
+      <BookingDetailsModal
+        open={Boolean(detailsItem)}
+        item={detailsItem}
+        salonName={bundle.salon.name}
+        barberName={bundle.barber?.name}
+        onClose={() => setDetailsItem(null)}
+      />
+
+      <BookingConfirmModal
+        open={Boolean(confirmState)}
+        action={confirmState?.action ?? null}
+        item={confirmState?.item ?? null}
+        busy={actionBusy}
+        onClose={() => !actionBusy && setConfirmState(null)}
+        onConfirm={handleExecuteConfirm}
+      />
+
+      <RescheduleRebookModal
+        open={Boolean(timeModalState)}
+        mode={timeModalState?.mode ?? 'reschedule'}
+        item={timeModalState?.item ?? null}
+        busy={actionBusy}
+        error={timeModalError}
+        onClose={() => {
+          if (!actionBusy) {
+            setTimeModalState(null);
+            setTimeModalError(null);
+          }
+        }}
+        onSubmit={handleTimeModalSubmit}
+      />
+
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

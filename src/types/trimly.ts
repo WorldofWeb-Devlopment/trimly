@@ -113,6 +113,7 @@ export interface OwnerReservation {
   start_at: string;
   end_at: string;
   cancelled_at: string | null;
+  archived_at?: string | null;
   created_at: string;
 }
 
@@ -142,6 +143,7 @@ export interface ReservationDetailsViewRow {
   start_at: string;
   end_at: string;
   cancelled_at: string | null;
+  archived_at?: string | null;
   created_at: string;
 }
 

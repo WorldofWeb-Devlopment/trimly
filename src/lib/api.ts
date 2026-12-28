@@ -293,6 +293,99 @@ export async function updateReservationStatus(
   return { ok: true, id: data.id, status: data.status };
 }
 
+export async function rescheduleBooking(
+  reservationId: string,
+  newStartAt: string,
+): Promise<ApiResult<{ id: string; booking_code?: string; start_at: string; end_at: string }>> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.rpc('owner_reschedule_booking', {
+    p_reservation_id: reservationId,
+    p_new_start_at: newStartAt,
+  });
+  if (error) {
+    return { ok: false, code: 'NETWORK_ERROR', message: extractErrorMessage(error, 'Unable to reschedule booking.') };
+  }
+  if (!data?.ok) {
+    return { ok: false, code: data?.code ?? 'SLOT_UNAVAILABLE', message: data?.message ?? 'Could not reschedule booking.' };
+  }
+  return { ok: true, id: data.id, booking_code: data.booking_code, start_at: data.start_at, end_at: data.end_at };
+}
+
+export async function rebookBooking(
+  reservationId: string,
+  newStartAt: string,
+  idempotencyKey?: string,
+): Promise<ApiResult<{ id: string; booking_code?: string; booking_ref?: string; start_at: string; end_at: string }>> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.rpc('owner_rebook_booking', {
+    p_reservation_id: reservationId,
+    p_new_start_at: newStartAt,
+    p_idempotency_key: idempotencyKey ?? null,
+  });
+  if (error) {
+    return { ok: false, code: 'NETWORK_ERROR', message: extractErrorMessage(error, 'Unable to rebook appointment.') };
+  }
+  if (!data?.ok) {
+    return { ok: false, code: data?.code ?? 'SLOT_UNAVAILABLE', message: data?.message ?? 'Could not rebook appointment.' };
+  }
+  return {
+    ok: true,
+    id: data.id,
+    booking_code: data.booking_code,
+    booking_ref: data.booking_ref,
+    start_at: data.start_at,
+    end_at: data.end_at,
+  };
+}
+
+export async function archiveBooking(
+  reservationId: string,
+): Promise<ApiResult<{ id: string; booking_code?: string; archived_at: string }>> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.rpc('owner_archive_booking', {
+    p_reservation_id: reservationId,
+  });
+  if (error) {
+    return { ok: false, code: 'NETWORK_ERROR', message: extractErrorMessage(error, 'Unable to archive booking.') };
+  }
+  if (!data?.ok) {
+    return { ok: false, code: data?.code ?? 'INVALID_STATE', message: data?.message ?? 'Could not archive booking.' };
+  }
+  return { ok: true, id: data.id, booking_code: data.booking_code, archived_at: data.archived_at };
+}
+
+export async function restoreBooking(
+  reservationId: string,
+): Promise<ApiResult<{ id: string; booking_code?: string; status: string }>> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.rpc('owner_restore_booking', {
+    p_reservation_id: reservationId,
+  });
+  if (error) {
+    return { ok: false, code: 'NETWORK_ERROR', message: extractErrorMessage(error, 'Unable to restore booking.') };
+  }
+  if (!data?.ok) {
+    return { ok: false, code: data?.code ?? 'INVALID_STATE', message: data?.message ?? 'Could not restore booking.' };
+  }
+  return { ok: true, id: data.id, booking_code: data.booking_code, status: data.status };
+}
+
+export async function deleteBookingPermanently(
+  reservationId: string,
+): Promise<ApiResult<{ id: string; booking_code?: string }>> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.rpc('owner_delete_booking_permanently', {
+    p_reservation_id: reservationId,
+  });
+  if (error) {
+    return { ok: false, code: 'NETWORK_ERROR', message: extractErrorMessage(error, 'Unable to delete booking.') };
+  }
+  if (!data?.ok) {
+    return { ok: false, code: data?.code ?? 'INVALID_STATE', message: data?.message ?? 'Could not delete booking.' };
+  }
+  return { ok: true, id: data.id, booking_code: data.booking_code };
+}
+
 export async function upsertService(input: {
   salonId: string;
   serviceId: string | null;
